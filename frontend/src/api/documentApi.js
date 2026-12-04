@@ -170,23 +170,44 @@ const SEARCH_BASE = import.meta.env.VITE_API_BASE ?? "http://localhost:8000";
 /**
  * searchDocuments — semantic search across ALL indexed docs.
  *
- * @param {string}   query      Natural-language query
- * @param {object}   opts
- * @param {string[]} opts.formats  Filter by format labels, e.g. ["PDF","CSV"]
- * @param {string[]} opts.docIds   Filter by specific document IDs
- * @param {number}   opts.topK     Max results (default 10)
+ * @param {string}      query              Natural-language query
+ * @param {object}      opts
+ * @param {string[]}    opts.formats       Filter by format labels, e.g. ["PDF","CSV"]
+ * @param {string[]}    opts.docIds        Filter by specific document IDs
+ * @param {number}      opts.topK          Max results (default 10)
+ * @param {number}      opts.minScore      Optional similarity threshold override
+ * @param {boolean}     opts.useMmr        Optional MMR diversity toggle
+ * @param {boolean}     opts.useBm25       Optional BM25 hybrid toggle
+ * @param {AbortSignal} opts.signal        Optional AbortController signal
  *
- * @returns {Promise<{query, total, results: SearchResult[]}>}
+ * @returns {Promise<{query, total, search_time_ms, results: SearchResult[]}>}
  */
-export async function searchDocuments(query, { formats = [], docIds = [], topK = 10 } = {}) {
+export async function searchDocuments(
+  query,
+  { formats = [], docIds = [], topK = 10, minScore, useMmr, useBm25, signal } = {}
+) {
   const params = new URLSearchParams({ q: query, top_k: topK });
-  if (formats.length)  params.set("formats",  formats.join(","));
-  if (docIds.length)   params.set("doc_ids",  docIds.join(","));
+  if (formats.length)             params.set("formats",  formats.join(","));
+  if (docIds.length)              params.set("doc_ids",  docIds.join(","));
+  if (minScore !== undefined)     params.set("min_score", String(minScore));
+  if (useMmr !== undefined)       params.set("use_mmr",   String(useMmr));
+  if (useBm25 !== undefined)      params.set("use_bm25",  String(useBm25));
 
-  const res = await fetch(`${SEARCH_BASE}/api/documents/search/?${params}`);
+  const res = await fetch(`${SEARCH_BASE}/api/documents/search/?${params}`, { signal });
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
     throw new Error(body.error ?? `Search failed (${res.status})`);
+  }
+  return res.json();
+}
+
+/**
+ * getSearchStats — fetch indexed document/chunk counts per format & cache telemetry.
+ */
+export async function getSearchStats({ signal } = {}) {
+  const res = await fetch(`${SEARCH_BASE}/api/documents/search/stats/`, { signal });
+  if (!res.ok) {
+    throw new Error(`Failed to fetch search stats (${res.status})`);
   }
   return res.json();
 }

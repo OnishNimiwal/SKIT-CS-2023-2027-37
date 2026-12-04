@@ -13,7 +13,7 @@
  */
 
 import { useState, useEffect, useRef, useCallback } from "react";
-import { searchDocuments } from "../api/documentApi";
+import { getSearchStats, searchDocuments } from "../api/documentApi";
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -40,12 +40,13 @@ function HighlightedText({ text, query }) {
     .split(/\s+/)
     .filter(Boolean)
     .map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  if (!words.length) return <span>{text}</span>;
   const re = new RegExp(`(${words.join("|")})`, "gi");
   const parts = text.split(re);
   return (
     <span>
       {parts.map((p, i) =>
-        re.test(p) ? (
+        i % 2 === 1 ? (
           <mark key={i} style={{ background: "#fde047", color: "#1e293b", borderRadius: 3, padding: "0 2px" }}>
             {p}
           </mark>
@@ -123,8 +124,11 @@ function ScoreBar({ score }) {
 
 function ResultCard({ result, query, index }) {
   const [expanded, setExpanded] = useState(false);
+  const [showContext, setShowContext] = useState(false);
   const TEXT_LIMIT = 220;
-  const long = result.text.length > TEXT_LIMIT;
+  const displaySource = showContext && result.context ? result.context : result.text;
+  const hasWiderContext = Boolean(result.context && result.context.length > result.text.length);
+  const long = displaySource.length > TEXT_LIMIT;
 
   return (
     <div
@@ -141,8 +145,23 @@ function ResultCard({ result, query, index }) {
       }}
     >
       {/* Header */}
-      <div style={{ display: "flex", alignItems: "flex-start", gap: 10, flexWrap: "wrap" }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
         <FormatBadge format={result.format} color={result.format_color} />
+        {typeof result.vector_score === "number" && (
+          <span
+            style={{
+              fontSize: 11,
+              color: "#94a3b8",
+              background: "#0f172a",
+              border: "1px solid #334155",
+              borderRadius: 12,
+              padding: "2px 8px",
+            }}
+            title="Hybrid score breakdown"
+          >
+            vec {Math.round(result.vector_score * 100)}% · kw {Math.round((result.bm25_score || 0) * 100)}%
+          </span>
+        )}
         <span
           style={{
             fontSize: 12,
@@ -165,29 +184,48 @@ function ResultCard({ result, query, index }) {
           fontSize: 14,
           lineHeight: 1.7,
           color: "#cbd5e1",
+          whiteSpace: showContext ? "pre-wrap" : "normal",
         }}
       >
         <HighlightedText
-          text={expanded || !long ? result.text : result.text.slice(0, TEXT_LIMIT) + "…"}
+          text={expanded || showContext || !long ? displaySource : displaySource.slice(0, TEXT_LIMIT) + "…"}
           query={query}
         />
       </p>
 
-      {long && (
-        <button
-          onClick={() => setExpanded((x) => !x)}
-          style={{
-            background: "none",
-            border: "none",
-            color: "#818cf8",
-            cursor: "pointer",
-            fontSize: 12,
-            padding: 0,
-            textAlign: "left",
-          }}
-        >
-          {expanded ? "▲ Show less" : "▼ Show more"}
-        </button>
+      {(long || hasWiderContext) && (
+        <div style={{ display: "flex", gap: 16, alignItems: "center" }}>
+          {long && !showContext && (
+            <button
+              onClick={() => setExpanded((x) => !x)}
+              style={{
+                background: "none",
+                border: "none",
+                color: "#818cf8",
+                cursor: "pointer",
+                fontSize: 12,
+                padding: 0,
+              }}
+            >
+              {expanded ? "▲ Show less" : "▼ Show more"}
+            </button>
+          )}
+          {hasWiderContext && (
+            <button
+              onClick={() => setShowContext((x) => !x)}
+              style={{
+                background: "none",
+                border: "none",
+                color: "#38bdf8",
+                cursor: "pointer",
+                fontSize: 12,
+                padding: 0,
+              }}
+            >
+              {showContext ? "Hide neighbouring chunks" : "⊕ Expand surrounding context"}
+            </button>
+          )}
+        </div>
       )}
     </div>
   );
@@ -196,7 +234,7 @@ function ResultCard({ result, query, index }) {
 
 // ─── Format Filter Pill ──────────────────────────────────────────────────────
 
-function FormatPill({ meta, active, toggle }) {
+function FormatPill({ meta, active, count, toggle }) {
   return (
     <button
       onClick={toggle}
@@ -216,6 +254,9 @@ function FormatPill({ meta, active, toggle }) {
       }}
     >
       {meta.icon} {meta.label}
+      {typeof count === "number" && count > 0 && (
+        <span style={{ opacity: 0.75, fontSize: 11 }}>({count})</span>
+      )}
     </button>
   );
 }
@@ -230,35 +271,68 @@ export default function UnifiedSearch() {
   const [loading, setLoading]       = useState(false);
   const [error, setError]           = useState("");
   const [topK, setTopK]             = useState(10);
+  const [formatCounts, setFormatCounts] = useState({});
   const debounceRef                 = useRef(null);
+  const abortRef                    = useRef(null);
   const inputRef                    = useRef(null);
 
+  // Fetch indexed document counts once on mount (best effort)
+  useEffect(() => {
+    const controller = new AbortController();
+    getSearchStats({ signal: controller.signal })
+      .then((stats) => {
+        const counts = {};
+        for (const item of stats.formats || []) {
+          counts[item.format] = item.documents;
+        }
+        setFormatCounts(counts);
+      })
+      .catch(() => {});
+    return () => controller.abort();
+  }, []);
+
   const doSearch = useCallback(async (q, formats, k) => {
-    if (!q.trim()) { setResults(null); return; }
+    abortRef.current?.abort();
+    if (!q.trim()) {
+      setResults(null);
+      setLoading(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    abortRef.current = controller;
+
     setLoading(true);
     setError("");
     try {
       const data = await searchDocuments(q, {
         formats: [...formats],
         topK: k,
+        signal: controller.signal,
       });
       setResults(data);
     } catch (e) {
+      if (e.name === "AbortError") return; // Superseded by newer query
       setError(e.message);
       setResults(null);
     } finally {
-      setLoading(false);
+      if (abortRef.current === controller) {
+        setLoading(false);
+      }
     }
   }, []);
 
-  // Debounced search on input change
+  // Debounced search on input change (320ms snappy response + AbortController safety)
   useEffect(() => {
     clearTimeout(debounceRef.current);
     debounceRef.current = setTimeout(
       () => doSearch(query, activeFormats, topK),
-      520
+      320
     );
-    return () => clearTimeout(debounceRef.current);
+    return () => {
+      clearTimeout(debounceRef.current);
+      abortRef.current?.abort();
+    };
   }, [query, activeFormats, topK, doSearch]);
 
   const toggleFormat = (label) =>
@@ -423,6 +497,7 @@ export default function UnifiedSearch() {
               key={meta.label}
               meta={meta}
               active={activeFormats.has(meta.label)}
+              count={formatCounts[meta.label]}
               toggle={() => toggleFormat(meta.label)}
             />
           ))}
@@ -525,6 +600,11 @@ export default function UnifiedSearch() {
               <p style={{ margin: 0, color: "#94a3b8", fontSize: 13 }}>
                 <strong style={{ color: "#f1f5f9" }}>{results.total}</strong> results for{" "}
                 <strong style={{ color: "#818cf8" }}>"{results.query}"</strong>
+                {typeof results.search_time_ms === "number" && (
+                  <span style={{ color: "#64748b", marginLeft: 8, fontSize: 12 }}>
+                    ({results.search_time_ms} ms)
+                  </span>
+                )}
               </p>
               {/* Format distribution pills */}
               <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
