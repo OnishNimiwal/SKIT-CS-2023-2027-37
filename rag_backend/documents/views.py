@@ -8,7 +8,7 @@ from rest_framework.parsers import MultiPartParser
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from chat.rag import delete_document, ingest_file
+from chat.rag import delete_document, ingest_file_with_meta
 from chat.multimodal_extractor import ALL_SUPPORTED
 from .models import Document
 from .serializers import DocumentUploadSerializer
@@ -59,14 +59,11 @@ class DocumentListCreateView(GenericAPIView):
             embedding_status="pending",
         )
 
-        # Ingest synchronously (for large files consider Celery task)
+        # Ingest in a single pass (avoids duplicate OCR / PDF / Whisper work)
         try:
-            count = ingest_file(doc.file.path, str(doc.id))
-            # Detect format from extractor result
-            from chat.multimodal_extractor import extract_from_file
-            meta = extract_from_file(doc.file.path)
-            doc.chunk_count = count
-            doc.source_format = meta["format"]
+            result = ingest_file_with_meta(doc.file.path, str(doc.id))
+            doc.chunk_count = result["chunks"]
+            doc.source_format = result["format"]
             doc.embedding_status = "done"
         except Exception as exc:
             doc.embedding_status = "failed"
