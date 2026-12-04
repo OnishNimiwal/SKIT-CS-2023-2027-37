@@ -34,7 +34,7 @@ except RuntimeError:
 
 from django.test import RequestFactory
 
-from documents.search_views import UnifiedSearchView, FORMAT_COLORS
+from documents.search_views import FORMAT_COLORS, SearchStatsView, UnifiedSearchView
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -300,3 +300,79 @@ class TestFormatColors:
 
     def test_unknown_format_has_fallback(self):
         assert "Unknown" in FORMAT_COLORS
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Telemetry, tuning params & stats endpoint
+# ─────────────────────────────────────────────────────────────────────────────
+
+@pytest.mark.django_db
+class TestSearchTelemetryAndStats:
+
+    def test_search_time_ms_included(self, factory, view):
+        with _mock_retrieve():
+            request = factory.get("/api/documents/search/", {"q": "refinery"})
+            response = view(request)
+        assert response.status_code == 200
+        assert "search_time_ms" in response.data
+        assert isinstance(response.data["search_time_ms"], float)
+        assert response.data["search_time_ms"] >= 0.0
+
+    def test_optional_tuning_params_forwarded(self, factory, view):
+        with patch("documents.search_views.retrieve_chunks") as mock_rc:
+            mock_rc.return_value = MOCK_CHUNKS
+            request = factory.get(
+                "/api/documents/search/",
+                {
+                    "q": "mrpl",
+                    "min_score": "0.45",
+                    "use_mmr": "false",
+                    "use_bm25": "true",
+                    "use_cache": "0",
+                },
+            )
+            response = view(request)
+        assert response.status_code == 200
+        kwargs = mock_rc.call_args.kwargs
+        assert kwargs["min_score"] == pytest.approx(0.45)
+        assert kwargs["use_mmr"] is False
+        assert kwargs["use_bm25"] is True
+        assert kwargs["use_cache"] is False
+
+    def test_stats_view_returns_corpus_breakdown(self, factory):
+        from documents.models import Document
+
+        Document.objects.create(
+            file="documents/a.pdf",
+            title="a",
+            source_format="PDF",
+            embedding_status=Document.EmbeddingStatus.DONE,
+            chunk_count=5,
+        )
+        Document.objects.create(
+            file="documents/b.csv",
+            title="b",
+            source_format="CSV",
+            embedding_status=Document.EmbeddingStatus.DONE,
+            chunk_count=3,
+        )
+        Document.objects.create(
+            file="documents/c.pdf",
+            title="c",
+            source_format="PDF",
+            embedding_status=Document.EmbeddingStatus.FAILED,
+            chunk_count=0,
+        )
+
+        stats_view = SearchStatsView.as_view()
+        request = factory.get("/api/documents/search/stats/")
+        response = stats_view(request)
+
+        assert response.status_code == 200
+        assert response.data["total_documents"] == 2
+        assert response.data["total_chunks"] == 8
+        assert "cache" in response.data
+        assert "supported_extensions" in response.data
+        by_fmt = {f["format"]: f for f in response.data["formats"]}
+        assert by_fmt["PDF"]["documents"] == 1
+        assert by_fmt["CSV"]["chunks"] == 3
