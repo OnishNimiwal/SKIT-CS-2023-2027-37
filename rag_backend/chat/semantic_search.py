@@ -343,11 +343,13 @@ def semantic_search(
     min_score = min_score if min_score is not None else cfg_min_score
     fetch_k = max(fetch_k if fetch_k is not None else cfg_fetch_k, top_k * 4)
 
-    # ── TTL Cache lookup ─────────────────────────────────────────────────────
+    # ── TTL Cache lookup (keyed by store instance so mocked stores stay isolated) ──
+    vs = get_vectorstore()
     cache = get_search_cache() if use_cache else None
     cache_key = ""
     if cache is not None:
         cache_key = make_cache_key(
+            store_id=id(vs),
             query=query,
             doc_ids=doc_ids,
             formats=formats,
@@ -387,7 +389,6 @@ def semantic_search(
     )
 
     # ── Vector similarity search ─────────────────────────────────────────────
-    vs = get_vectorstore()
     kwargs: dict[str, Any] = {"k": fetch_k}
     if where:
         kwargs["filter"] = where
