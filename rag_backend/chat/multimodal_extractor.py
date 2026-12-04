@@ -26,11 +26,17 @@ from __future__ import annotations
 
 import csv
 import logging
-import os
+import re
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+# Guard against huge spreadsheets exhausting memory during chunking
+MAX_TABULAR_ROWS = 25_000
+_WHITESPACE_RE = re.compile(r"[ \t]{2,}")
+_BLANK_LINES_RE = re.compile(r"\n{3,}")
 
 # ─── Format registry ────────────────────────────────────────────────────────
 
@@ -51,12 +57,35 @@ ALL_SUPPORTED = (
 
 # ─── Helpers ─────────────────────────────────────────────────────────────────
 
+def _clean_text(text: str) -> str:
+    """Collapse excessive horizontal spaces and blank lines without harming structure."""
+    if not text:
+        return ""
+    cleaned = _WHITESPACE_RE.sub(" ", text)
+    cleaned = _BLANK_LINES_RE.sub("\n\n", cleaned)
+    return cleaned.strip()
+
+
 def _make_result(text: str, fmt: str, ext: str, **meta: Any) -> dict:
     return {
-        "text": text.strip(),
+        "text": _clean_text(text),
         "format": fmt,
         "ext": ext,
         "extra_meta": meta,
+    }
+
+
+def get_supported_formats_info() -> dict[str, list[str]]:
+    """Return mapping of human-readable format labels to supported extensions."""
+    return {
+        "PDF": sorted(PDF_FORMATS),
+        "Word Document": sorted(DOCX_FORMATS),
+        "Text / Markdown": sorted(TEXT_FORMATS),
+        "Excel Spreadsheet": sorted(XLSX_FORMATS),
+        "CSV / TSV": sorted(CSV_FORMATS),
+        "PowerPoint": sorted(PPTX_FORMATS),
+        "Image (OCR)": sorted(IMAGE_FORMATS),
+        "Audio Transcript": sorted(AUDIO_FORMATS),
     }
 
 
@@ -78,8 +107,10 @@ def _extract_pdf(path: Path) -> dict:
     pages: list[str] = []
     with pymupdf.open(str(path)) as pdf:
         page_count = len(pdf)
-        for page in pdf:
-            pages.append(page.get_text())
+        for idx, page in enumerate(pdf, 1):
+            page_text = page.get_text("text").strip()
+            if page_text:
+                pages.append(f"[Page {idx}]\n{page_text}")
     return _make_result(
         "\n\n".join(pages), "PDF", ".pdf",
         page_count=page_count,
@@ -90,7 +121,7 @@ def _extract_docx(path: Path) -> dict:
     from docx import Document as DocxDocument
 
     doc = DocxDocument(str(path))
-    paragraphs = [p.text for p in doc.paragraphs if p.text.strip()]
+    paragraphs = [p.text.strip() for p in doc.paragraphs if p.text.strip()]
     # also grab table cells
     for table in doc.tables:
         for row in table.rows:
@@ -108,50 +139,69 @@ def _extract_xlsx(path: Path) -> dict:
 
     wb = openpyxl.load_workbook(str(path), read_only=True, data_only=True)
     sheet_texts: list[str] = []
-    sheet_names = wb.sheetnames
+    sheet_names = list(wb.sheetnames)
+    truncated = False
+    total_rows = 0
 
-    for name in sheet_names:
-        ws = wb[name]
-        rows: list[str] = []
-        for row in ws.iter_rows(values_only=True):
-            cells = [str(c) for c in row if c is not None and str(c).strip()]
-            if cells:
-                rows.append(" | ".join(cells))
-        if rows:
-            sheet_texts.append(f"[Sheet: {name}]\n" + "\n".join(rows))
+    try:
+        for name in sheet_names:
+            ws = wb[name]
+            rows: list[str] = []
+            for row in ws.iter_rows(values_only=True):
+                if total_rows >= MAX_TABULAR_ROWS:
+                    truncated = True
+                    break
+                cells = [str(c).strip() for c in row if c is not None and str(c).strip()]
+                if cells:
+                    rows.append(" | ".join(cells))
+                    total_rows += 1
+            if rows:
+                sheet_texts.append(f"[Sheet: {name}]\n" + "\n".join(rows))
+            if truncated:
+                break
+    finally:
+        wb.close()
 
-    wb.close()
     return _make_result(
         "\n\n".join(sheet_texts), "Excel Spreadsheet", path.suffix.lower(),
         sheet_names=sheet_names,
+        row_count=total_rows,
+        truncated=truncated,
     )
 
 
 def _extract_csv(path: Path) -> dict:
     delimiter = "\t" if path.suffix.lower() == ".tsv" else ","
     rows: list[str] = []
+    truncated = False
     try:
         with path.open(newline="", encoding="utf-8", errors="replace") as f:
             reader = csv.reader(f, delimiter=delimiter)
-            header = None
+            header: list[str] | None = None
             for i, row in enumerate(reader):
+                if i >= MAX_TABULAR_ROWS:
+                    truncated = True
+                    break
                 if i == 0:
-                    header = row
-                    rows.append(" | ".join(row))  # include header
+                    header = [h.strip() for h in row]
+                    rows.append(" | ".join(header))
+                elif header and len(row) == len(header):
+                    kv = ", ".join(
+                        f"{k}: {v.strip()}" for k, v in zip(header, row) if v.strip()
+                    )
+                    if kv:
+                        rows.append(kv)
                 else:
-                    if header and len(row) == len(header):
-                        # key=value pairs make retrieval more semantic
-                        rows.append(", ".join(
-                            f"{k}: {v}" for k, v in zip(header, row) if v.strip()
-                        ))
-                    else:
-                        rows.append(" | ".join(c for c in row if c.strip()))
+                    line = " | ".join(c.strip() for c in row if c.strip())
+                    if line:
+                        rows.append(line)
     except Exception as exc:
         logger.warning("CSV read failed for %s: %s", path, exc)
     fmt = "TSV" if path.suffix.lower() == ".tsv" else "CSV"
     return _make_result(
         "\n".join(rows), fmt, path.suffix.lower(),
         row_count=len(rows),
+        truncated=truncated,
     )
 
 
@@ -163,7 +213,14 @@ def _extract_pptx(path: Path) -> dict:
     for i, slide in enumerate(prs.slides, 1):
         slide_lines: list[str] = []
         for shape in slide.shapes:
-            if hasattr(shape, "text") and shape.text.strip():
+            if getattr(shape, "has_text_frame", False) and shape.text.strip():
+                slide_lines.append(shape.text.strip())
+            elif getattr(shape, "has_table", False):
+                for row in shape.table.rows:
+                    cells = [c.text.strip() for c in row.cells if c.text.strip()]
+                    if cells:
+                        slide_lines.append(" | ".join(cells))
+            elif hasattr(shape, "text") and shape.text.strip():
                 slide_lines.append(shape.text.strip())
         if slide_lines:
             slides.append(f"[Slide {i}]\n" + "\n".join(slide_lines))
@@ -177,30 +234,41 @@ def _extract_pptx(path: Path) -> dict:
 def _extract_image(path: Path) -> dict:
     try:
         import pytesseract
-        from PIL import Image
+        from PIL import Image, ImageOps
     except ImportError:
         raise RuntimeError(
             "pytesseract and Pillow are required for image OCR. "
             "Install them: pip install pytesseract Pillow"
         )
-    img = Image.open(str(path))
-    text = pytesseract.image_to_string(img)
+    with Image.open(str(path)) as img:
+        width, height = img.width, img.height
+        # Grayscale conversion improves OCR accuracy and reduces memory
+        gray = ImageOps.grayscale(img)
+        text = pytesseract.image_to_string(gray)
     return _make_result(
         text, "Image (OCR)", path.suffix.lower(),
-        image_size=f"{img.width}x{img.height}",
+        image_size=f"{width}x{height}",
     )
+
+
+@lru_cache(maxsize=2)
+def _load_whisper_model(model_name: str = "base"):
+    """Load and cache Whisper model once per worker process."""
+    import whisper
+
+    logger.info("Loading Whisper model '%s' (cached)...", model_name)
+    return whisper.load_model(model_name)
 
 
 def _extract_audio(path: Path) -> dict:
     try:
-        import whisper
+        import whisper  # noqa: F401
     except ImportError:
         raise RuntimeError(
             "openai-whisper is required for audio transcription. "
             "Install it: pip install openai-whisper"
         )
-    # Use base model by default — users on-prem can change to small/medium
-    model = whisper.load_model("base")
+    model = _load_whisper_model("base")
     result = model.transcribe(str(path), fp16=False)
     text = result.get("text", "")
     language = result.get("language", "unknown")
