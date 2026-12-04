@@ -18,6 +18,7 @@ from typing import TypedDict
 from django.conf import settings
 
 from .rag import get_vectorstore
+from .search_cache import get_search_cache, invalidate_search_cache
 from .semantic_search import (
     SemanticChunk,
     semantic_search,
@@ -35,6 +36,8 @@ __all__ = [
     "group_by_format",
     "build_context_string",
     "FORMAT_COLORS",
+    "get_search_cache",
+    "invalidate_search_cache",
 ]
 
 
@@ -68,6 +71,7 @@ def retrieve_chunks(
     use_mmr: bool = True,
     use_bm25: bool = True,
     expand_context: bool = True,
+    use_cache: bool = True,
 ) -> list[SemanticChunk]:
     """
     Retrieve semantically relevant chunks from ChromaDB.
@@ -105,6 +109,7 @@ def retrieve_chunks(
         bm25_weight=0.25 if use_bm25 else 0.0,
         expand_context=expand_context,
         context_window=1,
+        use_cache=use_cache,
     )
     # Keep the field names the LangGraph flow reads (graph.py, grading.py):
     # "chunk" = chunk_index, "score" = vector similarity (what RAG_GOOD_SCORE is tuned for).
