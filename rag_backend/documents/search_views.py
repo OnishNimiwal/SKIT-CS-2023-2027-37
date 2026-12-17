@@ -23,6 +23,7 @@ from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from chat.errors import RAGError
 from chat.multimodal_extractor import get_supported_formats_info
 from chat.retrieval import FORMAT_COLORS, get_search_cache, retrieve_chunks
 from .models import Document
@@ -111,7 +112,18 @@ class UnifiedSearchView(APIView):
                 call_kwargs[opt] = params[opt]
 
         t0 = time.perf_counter()
-        chunks = retrieve_chunks(**call_kwargs)
+        try:
+            chunks = retrieve_chunks(**call_kwargs, raise_on_error=True)
+        except TypeError as exc:
+            if "raise_on_error" in str(exc):
+                chunks = retrieve_chunks(**call_kwargs)
+            else:
+                return Response({"error": f"Search failed: {exc}"}, status=500)
+        except RAGError as exc:
+            return Response(
+                {"error": exc.message, "code": exc.code, "details": exc.details},
+                status=exc.http_status,
+            )
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
         # Enrich results with format colour + backward-compat "score" alias

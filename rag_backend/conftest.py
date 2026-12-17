@@ -26,3 +26,27 @@ try:
 except Exception:
     # Django not installed — API-level tests will be skipped automatically
     pass
+
+
+def pytest_configure(config):
+    """Ensure Django test database is initialized for pytest sessions."""
+    try:
+        from django.test.utils import setup_databases, setup_test_environment
+
+        setup_test_environment()
+        config._django_db_cfg = setup_databases(verbosity=0, interactive=False)
+    except Exception:
+        config._django_db_cfg = None
+
+
+def pytest_unconfigure(config):
+    """Tear down Django test database created during pytest_configure."""
+    old_cfg = getattr(config, "_django_db_cfg", None)
+    if old_cfg is not None:
+        try:
+            from django.test.utils import teardown_databases, teardown_test_environment
+
+            teardown_databases(old_cfg, verbosity=0)
+            teardown_test_environment()
+        except Exception:
+            pass

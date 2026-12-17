@@ -21,6 +21,8 @@ from typing import TYPE_CHECKING, Any
 from django.conf import settings
 from langchain_core.documents import Document
 
+from .errors import LocalLLMError, classify_llm_exception
+from .llm import validate_local_ollama_url
 from .multimodal_extractor import extract_from_file, is_supported
 from .search_cache import invalidate_search_cache
 
@@ -40,9 +42,10 @@ def get_vectorstore() -> Chroma:
     from langchain_chroma import Chroma
     from langchain_ollama import OllamaEmbeddings
 
+    base_url = validate_local_ollama_url(settings.OLLAMA_URL)
     embeddings = OllamaEmbeddings(
         model=settings.OLLAMA_EMBED_MODEL,
-        base_url=settings.OLLAMA_URL,
+        base_url=base_url,
     )
     return Chroma(
         collection_name="documents",
@@ -50,6 +53,11 @@ def get_vectorstore() -> Chroma:
         persist_directory=str(settings.VECTOR_DB_DIR),
         collection_metadata={"hnsw:space": "cosine"},  # relevance scores 0..1
     )
+
+
+def reset_vectorstore_cache() -> None:
+    """Clear cached Chroma vectorstore (useful after settings changes or in tests)."""
+    get_vectorstore.cache_clear()
 
 
 @lru_cache(maxsize=1)
@@ -183,11 +191,18 @@ def ingest_file_with_meta(
 
     # ── Batched upsert into ChromaDB ─────────────────────────────────────────
     step = max(1, batch_size)
-    for start in range(0, len(docs), step):
-        vs.add_documents(
-            documents=docs[start : start + step],
-            ids=ids[start : start + step],
-        )
+    embed_model = getattr(settings, "OLLAMA_EMBED_MODEL", "")
+    try:
+        for start in range(0, len(docs), step):
+            vs.add_documents(
+                documents=docs[start : start + step],
+                ids=ids[start : start + step],
+            )
+    except LocalLLMError:
+        raise
+    except Exception as exc:
+        logger.error("Embedding/upsert failed for %s (doc_id=%s): %s", p.name, doc_id, exc)
+        raise classify_llm_exception(exc, model_name=embed_model) from exc
 
     invalidate_search_cache()
 

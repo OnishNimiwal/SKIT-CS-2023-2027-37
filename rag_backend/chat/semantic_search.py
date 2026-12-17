@@ -22,6 +22,7 @@ from typing import Any, TypedDict
 
 from django.conf import settings
 
+from .errors import LocalLLMError, RetrievalError, classify_llm_exception
 from .rag import get_vectorstore
 from .search_cache import get_search_cache, make_cache_key
 
@@ -327,6 +328,7 @@ def semantic_search(
     expand_context: bool = True,
     context_window: int = 1,
     use_cache: bool = True,
+    raise_on_error: bool = False,
 ) -> list[SemanticChunk]:
     """
     Retrieve semantically relevant chunks from ChromaDB with enhanced ranking.
@@ -344,7 +346,17 @@ def semantic_search(
     fetch_k = max(fetch_k if fetch_k is not None else cfg_fetch_k, top_k * 4)
 
     # ── TTL Cache lookup (keyed by store instance so mocked stores stay isolated) ──
-    vs = get_vectorstore()
+    try:
+        vs = get_vectorstore()
+    except LocalLLMError:
+        if raise_on_error:
+            raise
+        return []
+    except Exception as exc:
+        logger.error("Vectorstore initialization failed: %s", exc)
+        if raise_on_error:
+            raise RetrievalError("Vector store is unavailable.", details=str(exc)) from exc
+        return []
     cache = get_search_cache() if use_cache else None
     cache_key = ""
     if cache is not None:
@@ -395,8 +407,26 @@ def semantic_search(
 
     try:
         raw = vs.similarity_search_with_relevance_scores(query, **kwargs)
+    except LocalLLMError:
+        if raise_on_error:
+            raise
+        return []
     except Exception as exc:
         logger.error("ChromaDB search failed: %s", exc)
+        if raise_on_error:
+            classified = classify_llm_exception(
+                exc, model_name=getattr(settings, "OLLAMA_EMBED_MODEL", "")
+            )
+            # Only classify as LocalLLMError when the failure came from Ollama/network/timeout/model;
+            # otherwise treat as a vector-store RetrievalError.
+            msg_low = str(exc).lower()
+            is_llm_transport = any(
+                tok in msg_low
+                for tok in ("connection", "refused", "timeout", "timed out", "not found", "ollama", "11434")
+            ) or type(exc).__module__.startswith(("httpx", "ollama", "requests"))
+            if is_llm_transport:
+                raise classified from exc
+            raise RetrievalError("Document retrieval failed.", details=str(exc)) from exc
         return []
 
     if not raw:
