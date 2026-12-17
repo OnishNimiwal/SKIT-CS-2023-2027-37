@@ -8,6 +8,7 @@ from rest_framework.parsers import MultiPartParser
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from chat.errors import RAGError
 from chat.rag import delete_document, ingest_file_with_meta
 from chat.multimodal_extractor import ALL_SUPPORTED
 from .models import Document
@@ -65,11 +66,25 @@ class DocumentListCreateView(GenericAPIView):
             doc.chunk_count = result["chunks"]
             doc.source_format = result["format"]
             doc.embedding_status = "done"
+        except RAGError as exc:
+            doc.embedding_status = "failed"
+            doc.save(update_fields=["embedding_status"])
+            return Response(
+                {"error": exc.message, "code": exc.code, "details": exc.details},
+                status=exc.http_status,
+            )
+        except ValueError as exc:
+            doc.embedding_status = "failed"
+            doc.save(update_fields=["embedding_status"])
+            return Response(
+                {"error": f"Ingestion failed: {exc}", "code": "invalid_document"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         except Exception as exc:
             doc.embedding_status = "failed"
             doc.save(update_fields=["embedding_status"])
             return Response(
-                {"error": f"Ingestion failed: {exc}"},
+                {"error": f"Ingestion failed: {exc}", "code": "ingestion_error"},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
 
