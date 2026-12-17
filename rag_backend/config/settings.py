@@ -141,13 +141,24 @@ if cors_origins_env:
 OLLAMA_URL = os.getenv('OLLAMA_URL', 'http://127.0.0.1:11434').rstrip('/')
 OLLAMA_MODEL = os.getenv('OLLAMA_MODEL', 'qwen3:4b')
 ALLOW_EXTERNAL_AI = os.getenv('ALLOW_EXTERNAL_AI', 'False').lower() in ('true', '1', 'yes')
+OLLAMA_TIMEOUT = float(os.getenv('OLLAMA_TIMEOUT', '120'))
+OLLAMA_HEALTH_TIMEOUT = float(os.getenv('OLLAMA_HEALTH_TIMEOUT', '3'))
+OLLAMA_KEEP_ALIVE = os.getenv('OLLAMA_KEEP_ALIVE', '30m')
+OLLAMA_TEMPERATURE = float(os.getenv('OLLAMA_TEMPERATURE', '0.2'))
+_num_ctx = os.getenv('OLLAMA_NUM_CTX', '').strip()
+OLLAMA_NUM_CTX = int(_num_ctx) if _num_ctx else None
 
 # RAG configuration
 OLLAMA_EMBED_MODEL = os.getenv('OLLAMA_EMBED_MODEL', 'nomic-embed-text')
 # Qwen3 "thinking" (same switch as the main app's .env): "false" = answer directly (much faster),
-# "true" = step-by-step reasoning, empty = model default.
+# "true" = step-by-step reasoning, empty = model default. Only sent to thinking-capable models.
 _think = os.getenv('OLLAMA_THINK', 'false').strip().lower()
 OLLAMA_THINK = {'true': True, '1': True, 'yes': True, 'false': False, '0': False, 'no': False}.get(_think)
+OLLAMA_THINKING_MODELS = [
+    m.strip().lower()
+    for m in os.getenv('OLLAMA_THINKING_MODELS', 'qwen3,deepseek-r1').split(',')
+    if m.strip()
+]
 VECTOR_DB_DIR = BASE_DIR / 'vector_db'
 RAG_TOP_K = int(os.getenv('RAG_TOP_K', '4'))
 RAG_MIN_SCORE = float(os.getenv('RAG_MIN_SCORE', '0.3'))
