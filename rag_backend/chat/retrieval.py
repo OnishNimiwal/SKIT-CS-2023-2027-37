@@ -72,6 +72,7 @@ def retrieve_chunks(
     use_bm25: bool = True,
     expand_context: bool = True,
     use_cache: bool = True,
+    raise_on_error: bool = False,
 ) -> list[SemanticChunk]:
     """
     Retrieve semantically relevant chunks from ChromaDB.
@@ -110,6 +111,7 @@ def retrieve_chunks(
         expand_context=expand_context,
         context_window=1,
         use_cache=use_cache,
+        raise_on_error=raise_on_error,
     )
     # Keep the field names the LangGraph flow reads (graph.py, grading.py):
     # "chunk" = chunk_index, "score" = vector similarity (what RAG_GOOD_SCORE is tuned for).

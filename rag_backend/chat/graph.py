@@ -135,19 +135,19 @@ START -> validate --invalid--> reject -------------------------------> END
 Every node appends its name to `trace`, which the API returns as `workflow`.
 """
 
-import re
+import logging
 from functools import lru_cache
 
-from django.conf import settings
 from langchain_core.messages import AIMessage, SystemMessage
-from langchain_ollama import ChatOllama
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, MessagesState, StateGraph
 
 from .citations import select_citations
 from .context import fit_chunks_to_budget, trim_history
+from .errors import LocalLLMError, LocalLLMResponseError, RetrievalError
 from .grading import clean_query, decide_next_step, grade_chunks
 from .guards import classify_question, smalltalk_reply, validate_question
+from .llm import get_llm, invoke_llm, strip_think
 from .prompts import (
     NOT_FOUND,
     build_condense_prompt,
@@ -156,12 +156,7 @@ from .prompts import (
 )
 from .retrieval import retrieve_chunks
 
-_THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
-
-
-def strip_think(text: str) -> str:
-    """Remove Qwen3-style <think>...</think> reasoning blocks."""
-    return _THINK_RE.sub("", text).strip()
+logger = logging.getLogger(__name__)
 
 
 class RAGState(MessagesState):
@@ -175,17 +170,6 @@ class RAGState(MessagesState):
     sources: list[str]
     citations: list[dict]
     trace: list[str]
-
-
-@lru_cache(maxsize=1)
-def get_llm() -> ChatOllama:
-    return ChatOllama(
-        model=settings.OLLAMA_MODEL,
-        base_url=settings.OLLAMA_URL,   # local Ollama only
-        temperature=0.2,
-        reasoning=getattr(settings, "OLLAMA_THINK", False),  # Qwen3 thinking off by default (speed)
-        client_kwargs={"timeout": 120},
-    )
 
 
 def _trace(state: RAGState, name: str) -> list[str]:
@@ -238,19 +222,33 @@ def condense_node(state: RAGState):
     question = state["question"]
     if len(msgs) >= 3:  # there is earlier conversation to resolve against
         history = trim_history(msgs[:-1], max_messages=6, max_chars=2000)
-        rewritten = strip_think(
-            get_llm().invoke(build_condense_prompt(history, question)).content
-        )
-        question = rewritten or question
+        try:
+            rewritten = invoke_llm(build_condense_prompt(history, question), llm=get_llm())
+            question = rewritten or question
+        except LocalLLMResponseError as exc:
+            logger.warning("Condense step returned empty output; keeping original question: %s", exc)
     return {"question": question, "trace": _trace(state, "condense")}
 
 
 def retrieve_node(state: RAGState):
     """Retrieve relevant chunks and fit them to the context budget."""
     try:
-        chunks = retrieve_chunks(state["question"], state.get("doc_ids") or None)
-    except Exception:
-        chunks = []  # chat still responds if the vector DB is empty/unavailable
+        chunks = retrieve_chunks(
+            state["question"],
+            state.get("doc_ids") or None,
+            raise_on_error=True,
+        )
+    except (LocalLLMError, RetrievalError):
+        raise
+    except TypeError as exc:
+        if "raise_on_error" in str(exc):
+            chunks = retrieve_chunks(state["question"], state.get("doc_ids") or None)
+        else:
+            logger.warning("Retrieval TypeError; degrading to empty context: %s", exc)
+            chunks = []
+    except Exception as exc:
+        logger.warning("Unexpected retrieval failure; degrading to empty context: %s", exc)
+        chunks = []
     chunks = fit_chunks_to_budget(chunks)
     return {
         "chunks": chunks,
@@ -277,9 +275,10 @@ def rewrite_node(state: RAGState):
     """Weak or empty retrieval: rewrite the query as search keywords and try again."""
     question = state["question"]
     try:
-        raw = strip_think(get_llm().invoke(build_rewrite_prompt(question)).content)
+        raw = invoke_llm(build_rewrite_prompt(question), llm=get_llm())
         rewritten = clean_query(raw, fallback=question)
-    except Exception:
+    except LocalLLMResponseError as exc:
+        logger.warning("Rewrite step returned empty output; keeping query: %s", exc)
         rewritten = question
     return {
         "question": rewritten,
@@ -292,8 +291,8 @@ def generate_node(state: RAGState):
     """Build the prompt from retrieved chunks and recent history, then answer."""
     history = trim_history(state["messages"])
     system = SystemMessage(build_system_prompt(state["chunks"]))
-    reply = get_llm().invoke([system, *history])
-    return {"messages": [AIMessage(strip_think(reply.content))], "trace": _trace(state, "generate")}
+    answer = invoke_llm([system, *history], llm=get_llm())
+    return {"messages": [AIMessage(answer)], "trace": _trace(state, "generate")}
 
 
 def finalize_node(state: RAGState):
